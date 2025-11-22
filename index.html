@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CartPole RL Sandbox</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+    }
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      margin: 0;
+      background: radial-gradient(circle at 20% 20%, #1c2b3a, #0f1520 45%, #0b0f18);
+      color: #e9f1ff;
+      min-height: 100vh;
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 16px;
+      padding: 16px;
+    }
+    header {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.6rem;
+      letter-spacing: 0.04em;
+    }
+    #controls {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    button, input[type="range"] {
+      cursor: pointer;
+    }
+    button {
+      background: linear-gradient(135deg, #63a4ff, #8360c3);
+      border: none;
+      color: #0c1320;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.25);
+      transition: transform 120ms ease, box-shadow 120ms ease;
+    }
+    button:hover { transform: translateY(-1px); box-shadow: 0 12px 32px rgba(0,0,0,0.3);} 
+    button:active { transform: translateY(1px); box-shadow: 0 6px 18px rgba(0,0,0,0.25);} 
+    .panel {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 12px;
+      padding: 12px;
+      box-shadow: 0 12px 36px rgba(0,0,0,0.25);
+    }
+    #canvas-panel { display: flex; flex-direction: column; gap: 12px; }
+    #scene {
+      background: linear-gradient(180deg, #22344d 0%, #0e1623 80%);
+      border-radius: 10px;
+      border: 1px solid rgba(255,255,255,0.08);
+    }
+    #metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 10px;
+    }
+    .metric {
+      background: rgba(255, 255, 255, 0.05);
+      border-radius: 10px;
+      padding: 8px 10px;
+      border: 1px solid rgba(255,255,255,0.07);
+    }
+    .metric h3 { margin: 0 0 4px; font-size: 0.95rem; opacity: 0.85; }
+    .metric .value { font-size: 1.3rem; font-weight: 700; letter-spacing: 0.02em; }
+    label { display: flex; gap: 6px; align-items: center; font-size: 0.95rem; }
+    input[type="range"] { flex: 1; }
+    #network-panel {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      gap: 8px;
+    }
+    #network svg { width: 100%; height: 320px; background: rgba(255,255,255,0.02); border-radius: 10px; }
+    #log {
+      font-family: "JetBrains Mono", "SFMono-Regular", Menlo, monospace;
+      background: rgba(0,0,0,0.35);
+      padding: 8px;
+      border-radius: 10px;
+      height: 120px;
+      overflow-y: auto;
+      border: 1px solid rgba(255,255,255,0.08);
+      white-space: pre-wrap;
+    }
+    @media (max-width: 900px) {
+      body { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>CartPole RL Sandbox</h1>
+    <div id="controls">
+      <button id="toggle-train">Start Training</button>
+      <button id="reset">Reset</button>
+      <label>Learning Rate <input id="lr" type="range" min="0.0005" max="0.05" step="0.0005" value="0.01"></label>
+      <label>Discount γ <input id="gamma" type="range" min="0.8" max="0.99" step="0.01" value="0.97"></label>
+    </div>
+  </header>
+
+  <section id="canvas-panel" class="panel">
+    <canvas id="scene" width="720" height="360"></canvas>
+    <div id="metrics"></div>
+  </section>
+
+  <section id="network-panel" class="panel">
+    <div>
+      <h2 style="margin: 0 0 4px">Policy Network</h2>
+      <small>Weights encoded by link color, activations encoded by node fill.</small>
+    </div>
+    <div id="network"></div>
+    <div id="log"></div>
+  </section>
+
+<script>
+// Environment (classic CartPole)
+class CartPole {
+  constructor() {
+    this.gravity = 9.8;
+    this.massCart = 1.0;
+    this.massPole = 0.1;
+    this.totalMass = this.massCart + this.massPole;
+    this.length = 0.5; // actually half the pole length
+    this.poleMassLength = this.massPole * this.length;
+    this.forceMag = 10.0;
+    this.tau = 0.02; // seconds between state updates
+    this.reset();
+  }
+  reset() {
+    // small random initial state
+    this.state = [
+      Math.random() * 0.08 - 0.04,
+      Math.random() * 0.08 - 0.04,
+      Math.random() * 0.08 - 0.04,
+      Math.random() * 0.08 - 0.04,
+    ];
+    return this.state;
+  }
+  step(action) {
+    const x = this.state[0];
+    const xDot = this.state[1];
+    const theta = this.state[2];
+    const thetaDot = this.state[3];
+
+    const force = action === 1 ? this.forceMag : -this.forceMag;
+    const costheta = Math.cos(theta);
+    const sintheta = Math.sin(theta);
+
+    const temp = (force + this.poleMassLength * thetaDot * thetaDot * sintheta) / this.totalMass;
+    const thetaAcc = (this.gravity * sintheta - costheta * temp) /
+      (this.length * (4.0 / 3.0 - this.massPole * costheta * costheta / this.totalMass));
+    const xAcc = temp - this.poleMassLength * thetaAcc * costheta / this.totalMass;
+
+    const newX = x + this.tau * xDot;
+    const newXDot = xDot + this.tau * xAcc;
+    const newTheta = theta + this.tau * thetaDot;
+    const newThetaDot = thetaDot + this.tau * thetaAcc;
+
+    this.state = [newX, newXDot, newTheta, newThetaDot];
+
+    const done = newX < -2.4 || newX > 2.4 || newTheta < -0.2095 || newTheta > 0.2095;
+    const reward = done ? 0 : 1;
+    return { state: this.state, reward, done };
+  }
+}
+
+// Simple dense network helpers
+function zeros(rows, cols) {
+  const m = new Array(rows);
+  for (let r = 0; r < rows; r++) {
+    m[r] = new Array(cols).fill(0);
+  }
+  return m;
+}
+
+function randn() {
+  // Box-Muller
+  let u = 0, v = 0;
+  while (u === 0) u = Math.random();
+  while (v === 0) v = Math.random();
+  return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+}
+
+class PolicyNetwork {
+  constructor(input = 4, hidden = 8, output = 2) {
+    this.in = input; this.h = hidden; this.out = output;
+    this.W1 = zeros(hidden, input).map(row => row.map(() => randn() * 0.1));
+    this.b1 = new Array(hidden).fill(0);
+    this.W2 = zeros(output, hidden).map(row => row.map(() => randn() * 0.1));
+    this.b2 = new Array(output).fill(0);
+  }
+  forward(state) {
+    const h = new Array(this.h);
+    for (let i = 0; i < this.h; i++) {
+      let sum = this.b1[i];
+      for (let j = 0; j < this.in; j++) sum += this.W1[i][j] * state[j];
+      h[i] = Math.max(0, sum);
+    }
+    const logits = new Array(this.out);
+    for (let k = 0; k < this.out; k++) {
+      let sum = this.b2[k];
+      for (let i = 0; i < this.h; i++) sum += this.W2[k][i] * h[i];
+      logits[k] = sum;
+    }
+    const maxLogit = Math.max(...logits);
+    const exps = logits.map(v => Math.exp(v - maxLogit));
+    const sumExp = exps.reduce((a,b) => a + b, 0);
+    const probs = exps.map(v => v / sumExp);
+    return { hidden: h, logits, probs };
+  }
+  sampleAction(state) {
+    const { probs, hidden, logits } = this.forward(state);
+    const r = Math.random();
+    let accum = 0;
+    let action = 0;
+    for (let i = 0; i < probs.length; i++) {
+      accum += probs[i];
+      if (r < accum) { action = i; break; }
+    }
+    return { action, probs, hidden, logits };
+  }
+  update(batch, lr, gamma) {
+    const gW1 = zeros(this.h, this.in);
+    const gB1 = new Array(this.h).fill(0);
+    const gW2 = zeros(this.out, this.h);
+    const gB2 = new Array(this.out).fill(0);
+
+    for (const episode of batch) {
+      // compute returns
+      const returns = new Array(episode.rewards.length);
+      let running = 0;
+      for (let t = episode.rewards.length - 1; t >= 0; t--) {
+        running = episode.rewards[t] + gamma * running;
+        returns[t] = running;
+      }
+      const mean = returns.reduce((a,b) => a+b, 0) / returns.length;
+      const std = Math.sqrt(returns.reduce((a,b) => a + (b-mean)**2, 0) / returns.length + 1e-8);
+      const normReturns = returns.map(r => (r - mean) / std);
+
+      for (let t = 0; t < episode.states.length; t++) {
+        const state = episode.states[t];
+        const hidden = episode.hiddens[t];
+        const probs = episode.probs[t];
+        const action = episode.actions[t];
+        const G = normReturns[t];
+
+        const delta2 = probs.slice();
+        delta2[action] -= 1; // grad of log-softmax
+        for (let k = 0; k < this.out; k++) {
+          const grad = delta2[k] * G;
+          for (let i = 0; i < this.h; i++) gW2[k][i] += grad * hidden[i];
+          gB2[k] += grad;
+        }
+
+        const dh = new Array(this.h).fill(0);
+        for (let k = 0; k < this.out; k++) {
+          const grad = delta2[k] * G;
+          for (let i = 0; i < this.h; i++) dh[i] += this.W2[k][i] * grad;
+        }
+        for (let i = 0; i < this.h; i++) {
+          const gradRelu = hidden[i] > 0 ? 1 : 0;
+          const g = dh[i] * gradRelu;
+          for (let j = 0; j < this.in; j++) gW1[i][j] += g * state[j];
+          gB1[i] += g;
+        }
+      }
+    }
+
+    const scale = 1 / batch.reduce((a, ep) => a + ep.states.length, 0);
+    for (let i = 0; i < this.h; i++) {
+      for (let j = 0; j < this.in; j++) this.W1[i][j] -= lr * gW1[i][j] * scale;
+      this.b1[i] -= lr * gB1[i] * scale;
+    }
+    for (let k = 0; k < this.out; k++) {
+      for (let i = 0; i < this.h; i++) this.W2[k][i] -= lr * gW2[k][i] * scale;
+      this.b2[k] -= lr * gB2[k] * scale;
+    }
+  }
+}
+
+// Visualization helpers
+const canvas = document.getElementById('scene');
+const ctx = canvas.getContext('2d');
+const metricsEl = document.getElementById('metrics');
+const logEl = document.getElementById('log');
+
+const env = new CartPole();
+const policy = new PolicyNetwork();
+
+let episode = { states: [], actions: [], rewards: [], probs: [], hiddens: [] };
+let training = false;
+let lastSteps = 0;
+let bestSteps = 0;
+let totalEpisodes = 0;
+let lastReward = 0;
+let latestState = env.state.slice();
+let rafId = null;
+
+const svgNS = 'http://www.w3.org/2000/svg';
+const networkRoot = document.getElementById('network');
+const svg = document.createElementNS(svgNS, 'svg');
+networkRoot.appendChild(svg);
+const layerX = [80, 260, 440];
+const nodes = { input: [], hidden: [], output: [] };
+const edges = [];
+
+function createNetworkViz() {
+  const hSpacing = 40;
+  const vSpacing = 32;
+  const inputYStart = (320 - (4 - 1) * vSpacing) / 2;
+  const hiddenYStart = (320 - (policy.h - 1) * hSpacing) / 2;
+  const outputYStart = (320 - (policy.out - 1) * vSpacing) / 2;
+
+  // inputs
+  for (let i = 0; i < policy.in; i++) {
+    const cy = inputYStart + i * vSpacing;
+    nodes.input.push(makeNode(layerX[0], cy, `x${i+1}`));
+  }
+  for (let i = 0; i < policy.h; i++) {
+    const cy = hiddenYStart + i * hSpacing;
+    nodes.hidden.push(makeNode(layerX[1], cy, `h${i+1}`));
+  }
+  for (let i = 0; i < policy.out; i++) {
+    const cy = outputYStart + i * vSpacing * 2;
+    nodes.output.push(makeNode(layerX[2], cy, i === 0 ? 'Left' : 'Right'));
+  }
+
+  // edges
+  for (let i = 0; i < nodes.input.length; i++) {
+    for (let j = 0; j < nodes.hidden.length; j++) {
+      edges.push(makeEdge(nodes.input[i], nodes.hidden[j], () => policy.W1[j][i]));
+    }
+  }
+  for (let i = 0; i < nodes.hidden.length; i++) {
+    for (let j = 0; j < nodes.output.length; j++) {
+      edges.push(makeEdge(nodes.hidden[i], nodes.output[j], () => policy.W2[j][i]));
+    }
+  }
+}
+
+function makeNode(cx, cy, label) {
+  const g = document.createElementNS(svgNS, 'g');
+  const circle = document.createElementNS(svgNS, 'circle');
+  circle.setAttribute('cx', cx);
+  circle.setAttribute('cy', cy);
+  circle.setAttribute('r', 14);
+  circle.setAttribute('fill', 'rgba(255,255,255,0.1)');
+  circle.setAttribute('stroke', 'rgba(255,255,255,0.25)');
+  circle.setAttribute('stroke-width', '1.5');
+  const text = document.createElementNS(svgNS, 'text');
+  text.setAttribute('x', cx);
+  text.setAttribute('y', cy + 4);
+  text.setAttribute('text-anchor', 'middle');
+  text.setAttribute('font-size', '10');
+  text.textContent = label;
+  g.appendChild(circle);
+  g.appendChild(text);
+  svg.appendChild(g);
+  return { g, circle, text, cy, cx };
+}
+
+function makeEdge(src, dst, weightGetter) {
+  const line = document.createElementNS(svgNS, 'line');
+  line.setAttribute('x1', src.cx);
+  line.setAttribute('y1', src.cy);
+  line.setAttribute('x2', dst.cx);
+  line.setAttribute('y2', dst.cy);
+  line.setAttribute('stroke-width', 2);
+  svg.appendChild(line);
+  return { line, weightGetter };
+}
+
+createNetworkViz();
+
+function updateNetworkViz(activations) {
+  // activations: {input: [], hidden: [], output: []}
+  const act = activations || {};
+  [...nodes.input, ...nodes.hidden, ...nodes.output].forEach((node, idx) => {
+    const layer = idx < nodes.input.length ? 'input' : idx < nodes.input.length + nodes.hidden.length ? 'hidden' : 'output';
+    let layerIndex = 0;
+    if (layer === 'hidden') layerIndex = idx - nodes.input.length;
+    if (layer === 'output') layerIndex = idx - nodes.input.length - nodes.hidden.length;
+    const value = act[layer]?.[layerIndex] ?? 0;
+    const intensity = Math.min(1, Math.abs(value));
+    const hue = value >= 0 ? 200 : 10;
+    node.circle.setAttribute('fill', `hsla(${hue}, 80%, ${30 + intensity * 40}%, 0.9)`);
+  });
+  edges.forEach(edge => {
+    const w = edge.weightGetter();
+    const intensity = Math.min(1, Math.abs(w) * 2);
+    const hue = w >= 0 ? 160 : 0;
+    edge.line.setAttribute('stroke', `hsla(${hue}, 90%, ${40 + intensity * 30}%, 0.9)`);
+    edge.line.setAttribute('opacity', 0.35 + intensity * 0.65);
+  });
+}
+
+function draw(state) {
+  const [x, xDot, theta, thetaDot] = state;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.save();
+  ctx.translate(canvas.width / 2, canvas.height * 0.65);
+
+  // track
+  ctx.strokeStyle = '#6fb2ff';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(-360, 0);
+  ctx.lineTo(360, 0);
+  ctx.stroke();
+
+  const pixelsPerMeter = 100;
+  const cartX = x * pixelsPerMeter;
+  const cartY = 0;
+
+  ctx.fillStyle = '#0b1627';
+  ctx.strokeStyle = '#9ad8ff';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.roundRect(cartX - 35, cartY - 20, 70, 40, 8);
+  ctx.fill();
+  ctx.stroke();
+
+  // wheels
+  ctx.fillStyle = '#c1d6ff';
+  ctx.beginPath();
+  ctx.arc(cartX - 20, cartY + 22, 8, 0, Math.PI * 2);
+  ctx.arc(cartX + 20, cartY + 22, 8, 0, Math.PI * 2);
+  ctx.fill();
+
+  // pole
+  ctx.save();
+  ctx.translate(cartX, cartY - 20);
+  ctx.rotate(theta);
+  ctx.fillStyle = '#f2a65e';
+  ctx.strokeStyle = '#ffd59e';
+  ctx.beginPath();
+  ctx.roundRect(-5, -5, 10, -120, 6);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.restore();
+}
+
+function updateMetrics(step, reward) {
+  metricsEl.innerHTML = '';
+  const data = [
+    { label: 'Episode Steps', value: step },
+    { label: 'Reward This Episode', value: reward.toFixed(1) },
+    { label: 'Last Survival', value: lastSteps },
+    { label: 'Best Survival', value: bestSteps },
+    { label: 'Episodes', value: totalEpisodes },
+  ];
+  data.forEach(m => {
+    const div = document.createElement('div');
+    div.className = 'metric';
+    div.innerHTML = `<h3>${m.label}</h3><div class="value">${m.value}</div>`;
+    metricsEl.appendChild(div);
+  });
+}
+
+function pushLog(text) {
+  const time = new Date().toLocaleTimeString();
+  logEl.textContent = `[${time}] ${text}\n` + logEl.textContent;
+  logEl.scrollTop = 0;
+}
+
+function resetEpisode() {
+  episode = { states: [], actions: [], rewards: [], probs: [], hiddens: [] };
+  latestState = env.reset().slice();
+  lastReward = 0;
+}
+
+function trainingTick() {
+  if (!training) return;
+  const lr = parseFloat(document.getElementById('lr').value);
+  const gamma = parseFloat(document.getElementById('gamma').value);
+
+  const { action, probs, hidden } = policy.sampleAction(latestState);
+  const { state: nextState, reward, done } = env.step(action);
+
+  episode.states.push(latestState.slice());
+  episode.actions.push(action);
+  episode.rewards.push(reward);
+  episode.probs.push(probs);
+  episode.hiddens.push(hidden);
+
+  latestState = nextState.slice();
+  lastReward += reward;
+
+  updateMetrics(episode.states.length, lastReward);
+  draw(latestState);
+  updateNetworkViz({ input: latestState, hidden, output: probs });
+
+  if (done) {
+    lastSteps = episode.states.length;
+    bestSteps = Math.max(bestSteps, lastSteps);
+    totalEpisodes += 1;
+    policy.update([episode], lr, gamma);
+    pushLog(`Episode ${totalEpisodes}: survived ${lastSteps} steps, reward ${lastReward.toFixed(1)}`);
+    resetEpisode();
+  }
+  rafId = requestAnimationFrame(trainingTick);
+}
+
+function startTraining() {
+  if (training) return;
+  training = true;
+  document.getElementById('toggle-train').textContent = 'Pause Training';
+  trainingTick();
+}
+function pauseTraining() {
+  training = false;
+  document.getElementById('toggle-train').textContent = 'Start Training';
+  if (rafId) cancelAnimationFrame(rafId);
+}
+
+document.getElementById('toggle-train').addEventListener('click', () => {
+  training ? pauseTraining() : startTraining();
+});
+
+document.getElementById('reset').addEventListener('click', () => {
+  pauseTraining();
+  resetEpisode();
+  draw(latestState);
+  updateMetrics(0, 0);
+  pushLog('Environment and policy reset.');
+});
+
+resetEpisode();
+draw(latestState);
+updateMetrics(0, 0);
+updateNetworkViz({ input: latestState, hidden: new Array(policy.h).fill(0), output: [0.5, 0.5] });
+pushLog('Ready. Click "Start Training" to begin policy-gradient updates.');
+</script>
+</body>
+</html>
